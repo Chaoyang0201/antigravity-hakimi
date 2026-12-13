@@ -268,31 +268,242 @@ function isCompanionOrTempFile(fileName) {
 
 // ============================================================================
 // 逐请求已计价账本持久化、合成数据隔离与幂等入账
+//
+// 存储形态：pricing_ledger_v1.json 为压缩快照（compact JSON），
+// pricing_ledger_v1.journal.jsonl 为自上次压缩以来的追加变更日志。
+// 热路径只把变更记录 append 到 journal（O(变更字节)），避免每来一条调用就
+// JSON.stringify + 整文件原子重写数百 MB 快照；journal 达到阈值或发现旧的
+// 大体积缩进快照时，再折叠为新快照并清空 journal。
 // ============================================================================
 let cachedLedger = null;
 let pendingLedgerFlushTimer = null;
-let pendingLedgerDraft = null;
+let pendingJournalEntries = new Map();
 let lastLedgerFlushAt = 0;
 const STREAMING_LEDGER_DEBOUNCE_MS = 1500;
 const STREAMING_LEDGER_MAX_DELAY_MS = 2500;
+
+// 逐请求明细的热保留窗口：账本的唯一时间敏感消费方是拼车主周期归因，其最长窗口为
+// weekly（7 天，见 meter-quota-cycle.js 的 WEEKLY_WINDOW_MS）；历史总量 / 52 周热力图
+// 由 transcript 扫描与 token_usage_archive_v2 按天归档承担，不依赖本账本的逐请求明细。
+// 取 14 天 = 2 个最长窗口，为窗口起点反推（resetMs - windowMs）、时钟偏移与延迟的
+// transcript/SSH 回填留出余量，同时把稳态体积封顶在近两周工作集。
+const LEDGER_RETENTION_DAYS = 14;
+// journal 超过该体积即触发折叠压缩（约 8MB / 1.3 万条），把全量快照重写
+// 频率从「每 2–5 秒一次」降到每天约一次。
+const LEDGER_JOURNAL_MAX_BYTES = 8 * 1024 * 1024;
+// 启动时发现超过该体积且仍是旧缩进格式的快照，后台做一次迁移压缩。
+const LEDGER_INITIAL_COMPACT_BYTES = 4 * 1024 * 1024;
+const LEDGER_SNAPSHOT_FORMAT = 'compact-journal-v1';
+let ledgerCompactionScheduled = false;
+let ledgerCompactionRunning = false;
+let ledgerCompactionTimer = null;
+
+function getLedgerJournalPath(p) {
+  return String(p).replace(/\.json$/i, '') + '.journal.jsonl';
+}
+
+function appendLedgerJournal(p, entries) {
+  if (!Array.isArray(entries) || !entries.length) return { ok: true, appended: 0 };
+  try {
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    const chunk = entries.map((rec) => JSON.stringify(rec)).join('\n') + '\n';
+    fs.appendFileSync(getLedgerJournalPath(p), chunk, 'utf8');
+    return { ok: true, appended: entries.length };
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err) };
+  }
+}
+
+// 读取并回放 journal；末尾可能存在崩溃造成的半行，逐行容错跳过。
+function readLedgerJournalEntries(p) {
+  let content = '';
+  try {
+    content = fs.readFileSync(getLedgerJournalPath(p), 'utf8');
+  } catch {
+    return [];
+  }
+  if (!content.trim()) return [];
+  const entries = [];
+  for (const line of content.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const rec = JSON.parse(trimmed);
+      if (rec && typeof rec === 'object' && rec.callId && !isSyntheticCall(rec.callId, rec)) {
+        entries.push(rec);
+      }
+    } catch {
+      // 容忍 torn write：跳过无法解析的行（通常只是最后半行）
+    }
+  }
+  return entries;
+}
+
+function replayLedgerJournal(ledger, p) {
+  if (!ledger || typeof ledger !== 'object' || !ledger.calls) return 0;
+  const entries = readLedgerJournalEntries(p);
+  for (const rec of entries) {
+    const id = rec.callId;
+    const existing = ledger.calls[id];
+    // 同 ID 以 updatedAt 较新者为准，避免压缩/截断崩溃窗口里的旧日志覆盖新记录
+    if (existing && Number(existing.updatedAt || 0) > Number(rec.updatedAt || 0)) continue;
+    ledger.calls[id] = rec;
+  }
+  return entries.length;
+}
+
+function pruneLedgerCallsByRetention(calls, cutoffMs) {
+  const kept = {};
+  let removed = 0;
+  for (const [id, rec] of Object.entries(calls || {})) {
+    if (!rec || typeof rec !== 'object') {
+      kept[id] = rec;
+      continue;
+    }
+    const ts = getCallSortTimestamp(rec);
+    if (ts > 0 && ts < cutoffMs) {
+      removed += 1;
+      continue;
+    }
+    kept[id] = rec;
+  }
+  return { calls: kept, removed };
+}
 
 function flushPricingLedger() {
   if (pendingLedgerFlushTimer) {
     clearTimeout(pendingLedgerFlushTimer);
     pendingLedgerFlushTimer = null;
   }
-  if (!pendingLedgerDraft) {
+  if (pendingJournalEntries.size === 0) {
     return { ok: true, flushed: false };
   }
-  const toSave = pendingLedgerDraft;
-  pendingLedgerDraft = null;
-  const saveRes = savePricingLedger(toSave);
-  if (saveRes.ok) {
+  const entries = Array.from(pendingJournalEntries.values());
+  pendingJournalEntries.clear();
+  const p = getPricingLedgerPath();
+  const appendRes = appendLedgerJournal(p, entries);
+  if (appendRes.ok) {
     lastLedgerFlushAt = Date.now();
-  } else {
-    pendingLedgerDraft = toSave;
+    scheduleLedgerCompactionIfNeeded(p);
+    return { ok: true, flushed: true, appended: appendRes.appended };
   }
-  return { ...saveRes, flushed: Boolean(saveRes.ok) };
+  // 追加失败时放回待写集合，等待下一次 flush 重试（后到的更新会覆盖同 ID）
+  for (const rec of entries) {
+    if (rec && rec.callId) pendingJournalEntries.set(rec.callId, rec);
+  }
+  return { ...appendRes, flushed: false };
+}
+
+// 把快照 + journal 折叠为紧凑快照，按保留窗口裁剪，随后清空 journal。
+// 显式传入目录/文件路径时不触碰全局缓存，供测试与离线工具使用。
+function compactPricingLedgerAtPath(overridePathOrDir, options = {}) {
+  const p = getPricingLedgerPath(overridePathOrDir);
+  const now = Number.isFinite(Number(options.now)) ? Number(options.now) : Date.now();
+  const retentionDays = options.retentionDays === undefined
+    ? LEDGER_RETENTION_DAYS
+    : Number(options.retentionDays);
+
+  const ledger = loadPricingLedger(p);
+  if (ledger && ledger.__corrupted) {
+    return { ok: false, error: ledger.__error || '账本已损坏，已阻止压缩覆盖', path: p };
+  }
+  const before = Object.keys(ledger.calls || {}).length;
+  let calls = ledger.calls || {};
+  const prunedSpeed = pruneExcessSpeedSamples(calls);
+
+  let removedByAge = 0;
+  if (Number.isFinite(retentionDays) && retentionDays > 0) {
+    const cutoffMs = now - retentionDays * 86400000;
+    const pruned = pruneLedgerCallsByRetention(calls, cutoffMs);
+    calls = pruned.calls;
+    removedByAge = pruned.removed;
+  }
+
+  const compactLedger = {
+    version: ledger.version || '1.0.0',
+    updatedAt: new Date(now).toISOString(),
+    storageFormat: LEDGER_SNAPSHOT_FORMAT,
+    calls,
+  };
+  const saveRes = safeWriteJsonSync(p, compactLedger, {
+    indent: 0,
+    validate: (data) => data && typeof data === 'object' && typeof data.calls === 'object',
+  });
+  if (!saveRes.ok) {
+    return { ok: false, phase: saveRes.phase, error: saveRes.error || '压缩快照写入失败', path: p };
+  }
+
+  // 快照已原子替换；JS 单线程保证写入与下面的 journal 清空之间不会插入其它变更。
+  // 即使清空失败，下次回放也是同 ID 新者胜，不会产生错误数据。
+  let journalCleared = false;
+  try {
+    fs.writeFileSync(getLedgerJournalPath(p), '', 'utf8');
+    journalCleared = true;
+  } catch {}
+
+  return {
+    ok: true,
+    path: p,
+    ledger: compactLedger,
+    before,
+    after: Object.keys(calls).length,
+    removedByAge,
+    prunedSpeed: Boolean(prunedSpeed),
+    bytesWritten: saveRes.bytesWritten,
+    journalCleared,
+  };
+}
+
+function compactGlobalPricingLedger(options = {}) {
+  try { flushPricingLedger(); } catch {}
+  const p = getPricingLedgerPath();
+  const res = compactPricingLedgerAtPath(p, options);
+  if (res.ok) {
+    cachedLedger = res.ledger;
+  }
+  return res;
+}
+
+function scheduleLedgerCompaction(reason) {
+  if (ledgerCompactionScheduled || ledgerCompactionRunning) return;
+  ledgerCompactionScheduled = true;
+  ledgerCompactionTimer = setTimeout(() => {
+    ledgerCompactionTimer = null;
+    ledgerCompactionScheduled = false;
+    if (ledgerCompactionRunning) return;
+    ledgerCompactionRunning = true;
+    try {
+      compactGlobalPricingLedger({ reason });
+    } catch {
+      // 压缩失败保持原快照+journal 可用，下次阈值/启动再试
+    } finally {
+      ledgerCompactionRunning = false;
+    }
+  }, 1500);
+  if (typeof ledgerCompactionTimer.unref === 'function') ledgerCompactionTimer.unref();
+}
+
+function scheduleLedgerCompactionIfNeeded(p) {
+  try {
+    const st = fs.statSync(getLedgerJournalPath(p));
+    if (st.size >= LEDGER_JOURNAL_MAX_BYTES) scheduleLedgerCompaction('journal-size');
+  } catch {}
+}
+
+function resetPricingLedgerStateForTest() {
+  if (pendingLedgerFlushTimer) {
+    clearTimeout(pendingLedgerFlushTimer);
+    pendingLedgerFlushTimer = null;
+  }
+  if (ledgerCompactionTimer) {
+    clearTimeout(ledgerCompactionTimer);
+    ledgerCompactionTimer = null;
+  }
+  pendingJournalEntries.clear();
+  cachedLedger = null;
+  lastLedgerFlushAt = 0;
+  ledgerCompactionScheduled = false;
+  ledgerCompactionRunning = false;
 }
 
 function isSyntheticCall(callId, call = {}) {
@@ -379,8 +590,11 @@ function loadPricingLedger(overridePathOrDir) {
   });
 
   if (!readRes.exists) {
-    if (!overridePathOrDir) cachedLedger = def;
-    return def;
+    // 快照可能尚未由压缩生成（热路径只追加 journal），仍需回放 journal
+    const ledger = { ...def };
+    replayLedgerJournal(ledger, p);
+    if (!overridePathOrDir) cachedLedger = ledger;
+    return ledger;
   }
 
   if (readRes.corrupted && !readRes.recoveredFromBackup) {
@@ -413,6 +627,9 @@ function loadPricingLedger(overridePathOrDir) {
     }
   }
 
+  // 回放自上次压缩以来的追加变更（全局与显式目录均做，journal 不存在时为空操作）
+  replayLedgerJournal(ledger, p);
+
   // 正常落盘数据建立自动滚动备份，供损坏时恢复
   if (!readRes.corrupted && fs.existsSync(p)) {
     try {
@@ -422,7 +639,16 @@ function loadPricingLedger(overridePathOrDir) {
     } catch {}
   }
 
-  if (!overridePathOrDir) cachedLedger = ledger;
+  if (!overridePathOrDir) {
+    cachedLedger = ledger;
+    // 旧版全量缩进大快照：后台折叠为紧凑格式并接入 journal，避免升级后仍长期持有百 MB 缩进文件
+    try {
+      const st = fs.statSync(p);
+      if (raw.storageFormat !== LEDGER_SNAPSHOT_FORMAT && st.size >= LEDGER_INITIAL_COMPACT_BYTES) {
+        scheduleLedgerCompaction('legacy-large-snapshot');
+      }
+    } catch {}
+  }
   return ledger;
 }
 
@@ -472,7 +698,7 @@ function getCallSortTimestamp(rec) {
 /**
  * 每个准确模型 ID 最多保留最近 200 条速度样本；超出的只清除速度字段，计费与 token 数据保留不动
  */
-function pruneExcessSpeedSamples(draftCalls, limit = MAX_SPEED_SAMPLES_PER_MODEL || 200) {
+function pruneExcessSpeedSamples(draftCalls, limit = MAX_SPEED_SAMPLES_PER_MODEL || 200, dirtyIds = null) {
   if (!draftCalls || typeof draftCalls !== 'object') return false;
   const byModel = new Map();
   for (const [callId, rec] of Object.entries(draftCalls)) {
@@ -496,6 +722,7 @@ function pruneExcessSpeedSamples(draftCalls, limit = MAX_SPEED_SAMPLES_PER_MODEL
       delete copy.tps;
       delete copy.origin;
       draftCalls[entries[i].callId] = copy;
+      if (dirtyIds instanceof Set) dirtyIds.add(entries[i].callId);
       pruned = true;
     }
   }
@@ -519,13 +746,24 @@ function recordModelCalls(newCalls = [], options = {}) {
 
   // 使用独立副本避免在写入磁盘失败前原地修改共享缓存
   const draftCalls = { ...(ledger.calls || {}) };
+  const dirtyIds = new Set();
   let changed = false;
   let hasFinalUpdate = false;
+  // 全局生产账本只保留最近 LEDGER_RETENTION_DAYS 天的逐请求明细；
+  // 显式 agDir（测试/离线/定向目录）不做时间闸门，保持历史契约。
+  const retentionCutoffMs = targetDir
+    ? 0
+    : Date.now() - LEDGER_RETENTION_DAYS * 86400000;
 
   for (const call of newCalls) {
     if (!call || !call.callId) continue;
     // 默认阻止测试样例和合成调用污染生产账本
     if (!optsObj.allowSynthetic && isSyntheticCall(call.callId, call)) continue;
+    // 旧 transcript 重解析/缓存淘汰回灌时，超过保留窗口的历史调用不再进入热账本
+    if (retentionCutoffMs > 0) {
+      const incomingTs = getCallSortTimestamp(call);
+      if (incomingTs > 0 && incomingTs < retentionCutoffMs) continue;
+    }
 
     const callRemoteHostId = call.remoteHostId || optsObj.remoteHostId || undefined;
     const callRemoteLabel = call.remoteLabel || optsObj.remoteLabel || undefined;
@@ -552,6 +790,7 @@ function recordModelCalls(newCalls = [], options = {}) {
       }
       if (incomingEmail) nextRec.accountEmail = incomingEmail;
       draftCalls[call.callId] = nextRec;
+      dirtyIds.add(call.callId);
       changed = true;
       if (call.status !== 'streaming') hasFinalUpdate = true;
       continue;
@@ -599,57 +838,72 @@ function recordModelCalls(newCalls = [], options = {}) {
         if (!mergedRec.source || mergedRec.source === 'desktop') mergedRec.source = 'ssh';
       }
       draftCalls[call.callId] = mergedRec;
+      dirtyIds.add(call.callId);
       changed = true;
       if (stateProgressed || call.status !== 'streaming') hasFinalUpdate = true;
     }
   }
 
-  if (pruneExcessSpeedSamples(draftCalls)) {
+  if (pruneExcessSpeedSamples(draftCalls, MAX_SPEED_SAMPLES_PER_MODEL || 200, dirtyIds)) {
     changed = true;
   }
 
-  if (changed) {
-    const draftLedger = {
-      ...ledger,
-      calls: draftCalls,
-      updatedAt: new Date().toISOString()
-    };
-    const canDebounce =
-      !targetDir &&
-      options.immediate !== true &&
-      !hasFinalUpdate &&
-      Date.now() - lastLedgerFlushAt < STREAMING_LEDGER_MAX_DELAY_MS;
-    if (canDebounce) {
-      cachedLedger = draftLedger;
-      pendingLedgerDraft = draftLedger;
-      cachedTokenHistoryAt = 0;
-      if (!pendingLedgerFlushTimer) {
-        pendingLedgerFlushTimer = setTimeout(() => {
-          pendingLedgerFlushTimer = null;
-          flushPricingLedger();
-        }, STREAMING_LEDGER_DEBOUNCE_MS);
-        if (typeof pendingLedgerFlushTimer.unref === 'function') {
-          pendingLedgerFlushTimer.unref();
-        }
-      }
-      return createRecordResult(true, true);
-    }
-    if (!targetDir && pendingLedgerFlushTimer) {
-      clearTimeout(pendingLedgerFlushTimer);
-      pendingLedgerFlushTimer = null;
-      pendingLedgerDraft = null;
-    }
+  if (!changed) {
+    return createRecordResult(true, false);
+  }
+
+  const draftLedger = {
+    ...ledger,
+    calls: draftCalls,
+    updatedAt: new Date().toISOString()
+  };
+
+  // 显式目录（测试 / 离线 / 定向）保持同步全量快照契约，不引入 journal 状态
+  if (targetDir) {
     const saveRes = savePricingLedger(draftLedger, targetDir);
     if (!saveRes.ok) {
       return createRecordResult(false, false, saveRes.error || '保存账本落盘失败', saveRes.phase);
     }
-    if (!targetDir) {
-      lastLedgerFlushAt = Date.now();
-      cachedTokenHistoryAt = 0;
-    }
+    return createRecordResult(true, true);
   }
 
-  return createRecordResult(true, changed);
+  // 全局生产账本：内存视图立即更新，持久化只追加本次变更记录到 journal，
+  // 彻底避免每条调用都全量 stringify + 重写整个大账本。
+  cachedLedger = draftLedger;
+  cachedTokenHistoryAt = 0;
+  for (const id of dirtyIds) {
+    const rec = draftCalls[id];
+    if (rec) pendingJournalEntries.set(id, rec);
+  }
+
+  const canDebounce =
+    options.immediate !== true &&
+    !hasFinalUpdate &&
+    Date.now() - lastLedgerFlushAt < STREAMING_LEDGER_MAX_DELAY_MS;
+  if (canDebounce) {
+    if (!pendingLedgerFlushTimer) {
+      pendingLedgerFlushTimer = setTimeout(() => {
+        pendingLedgerFlushTimer = null;
+        flushPricingLedger();
+      }, STREAMING_LEDGER_DEBOUNCE_MS);
+      if (typeof pendingLedgerFlushTimer.unref === 'function') {
+        pendingLedgerFlushTimer.unref();
+      }
+    }
+    return createRecordResult(true, true);
+  }
+
+  if (pendingLedgerFlushTimer) {
+    clearTimeout(pendingLedgerFlushTimer);
+    pendingLedgerFlushTimer = null;
+  }
+  const flushRes = flushPricingLedger();
+  if (!flushRes.ok) {
+    return createRecordResult(false, false, flushRes.error || '账本追加落盘失败', flushRes.phase);
+  }
+  lastLedgerFlushAt = Date.now();
+
+  return createRecordResult(true, true);
 }
 
 // ============================================================================
@@ -2868,6 +3122,12 @@ module.exports = {
   savePricingLedger,
   setBoundedMap,
   getPricingLedgerPath,
+  getLedgerJournalPath,
+  compactPricingLedgerAtPath,
+  pruneLedgerCallsByRetention,
+  resetPricingLedgerStateForTest,
+  LEDGER_RETENTION_DAYS,
+  LEDGER_JOURNAL_MAX_BYTES,
   isSyntheticCall,
   quarantineSyntheticCalls,
   getCustomPlanPath,
